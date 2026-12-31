@@ -1,0 +1,74 @@
+name: Mirror home-assistant chart to oci.tusca.be
+
+# pajikos's GitHub Pages chart repo (https://pajikos.github.io/home-assistant-helm-chart/) 301-redirects index.yaml
+# and every chart artifact to a different host over plain HTTP (http://blog.pavelsklenar.com/...). The homelab
+# cluster's own apps (e.g. homelab-dashboard) only get HTTPS egress to the open internet, so anything reading that
+# repo from inside the cluster hangs until its own timeout fires. This job runs where there is no such restriction
+# (a self-hosted runner in this homelab, but outside that narrower policy) and re-publishes the exact, unmodified
+# chart artifact to oci.tusca.be, so the cluster only ever has to reach a host it already trusts over HTTPS.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-home-assistant
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: action-runners-taliamarine
+    steps:
+      - name: Check this runner can push to oci.tusca.be
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -q '"oci.tusca.be"' "${HOME}/.docker/config.json" || { echo "this runner has no Docker login for oci.tusca.be (hlctl arc add-registry)"; exit 1; }
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v5
+        with:
+          # v4.3.3 broke `helm push oci://host` with no chart path (homelab-dashboard's own publish.yaml hit this
+          # too): it rejects a bare-host OCI ref. Pin below that until a later Helm fixes it.
+          version: v4.3.2
+
+      - name: Find the latest upstream version
+        id: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          helm repo add home-assistant https://pajikos.github.io/home-assistant-helm-chart/
+          helm repo update home-assistant
+          version="$(helm search repo home-assistant/home-assistant -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["version"])')"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Latest upstream version: ${version}"
+
+      - name: Skip if oci.tusca.be already has this version
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ steps.upstream.outputs.version }}"
+          # The chart's own Chart.yaml name ("home-assistant", unmodified from upstream) is the OCI path helm push
+          # lands on: oci.tusca.be/home-assistant, matching this app's existing kustomization.yaml `name:` as-is.
+          # -f without a repository yet (the first run) answers 404: treat that the same as "not mirrored yet".
+          tags="$(curl -fsS "https://oci.tusca.be/v2/home-assistant/tags/list" || echo '{"tags":[]}')"
+          if echo "${tags}" | python3 -c "import json,sys; sys.exit(0 if '${version}' in (json.load(sys.stdin).get('tags') or []) else 1)"; then
+            echo "already mirrored, nothing to do"
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Pull and push the chart, unmodified
+        if: steps.check.outputs.needed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ steps.upstream.outputs.version }}"
+          export HELM_REGISTRY_CONFIG="${HOME}/.docker/config.json"
+          helm pull home-assistant/home-assistant --version "${version}" --destination /tmp
+          helm push "/tmp/home-assistant-${version}.tgz" oci://oci.tusca.be
